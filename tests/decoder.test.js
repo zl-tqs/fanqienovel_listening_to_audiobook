@@ -5,7 +5,11 @@ const path = require('node:path');
 const { JSDOM } = require('jsdom');
 
 const FQFont = require('../extension/font-map.js');
-const HTML_FIXTURE = path.join(__dirname, '..', 'HTML.txt');
+const HTML_FIXTURE_CANDIDATES = [
+  path.join(__dirname, '..', 'HTML.txt'),
+  path.join(__dirname, '..', 'novel_txt', 'HTML.txt'),
+];
+const HTML_FIXTURE = HTML_FIXTURE_CANDIDATES.find((file) => fs.existsSync(file)) || HTML_FIXTURE_CANDIDATES[0];
 const HAS_HTML_FIXTURE = fs.existsSync(HTML_FIXTURE);
 let decoder;
 

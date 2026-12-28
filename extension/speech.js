@@ -4,6 +4,7 @@
   else root.FQSpeech = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   const MAX_CHUNK_LENGTH = 60;
+  const MAX_SEGMENT_LENGTH = 4000;
   const SENTENCE_END = new Set(['。', '！', '？', '!', '?', '；', ';', '…', '\n']);
   const CLOSERS = new Set(['”', '’', '"', "'", '」', '』', '）', ')', ']', '】', '》']);
   const SOFT_BREAK = new Set(['，', ',', '、', '：', ':', '；', ';', '—', '－', '-', ' ']);
@@ -160,18 +161,22 @@
       this._lang = opts.lang || 'zh-CN';
       this._rate = clampRate(opts.rate, 1);
       this._voice = opts.voice || null;
-      const maxLen = Number(opts.maxChunkLength);
-      this._maxChunkLength = Number.isFinite(maxLen) && maxLen >= 8 ? Math.floor(maxLen) : MAX_CHUNK_LENGTH;
+      const maxLen = Number(opts.maxSegmentLength);
+      this._maxSegmentLength = Number.isFinite(maxLen) && maxLen >= 8 ? Math.floor(maxLen) : MAX_SEGMENT_LENGTH;
+      this._mergeParagraphs = opts.mergeParagraphs !== false;
       this._defer = typeof opts.defer === 'function' ? opts.defer : (fn) => setTimeout(fn, 30);
       this._onChange = typeof opts.onChange === 'function' ? opts.onChange : () => {};
+      this._onStart = typeof opts.onStart === 'function' ? opts.onStart : () => {};
       this._onComplete = typeof opts.onComplete === 'function' ? opts.onComplete : () => {};
       this._onError = typeof opts.onError === 'function' ? opts.onError : () => {};
 
       this._paragraphs = [];
+      this._batches = [];
+      this._paragraphToBatch = [];
+      this._cursor = 0;
       this._paragraphIndex = 0;
-      this._chunks = [];
-      this._chunksParagraph = -1;
-      this._chunkIndex = 0;
+      this._pendingParagraph = null;
+      this._queued = new Map();
       this._status = 'idle';
       this._runId = 0;
       this._disposed = false;
@@ -192,10 +197,11 @@
       this._paragraphs = (Array.isArray(paragraphs) ? paragraphs : [])
         .map((item) => cleanText(typeof item === 'string' ? item : item && item.text))
         .filter((text) => text.length > 0);
+      this._buildBatches();
+      this._cursor = 0;
       this._paragraphIndex = 0;
-      this._chunkIndex = 0;
-      this._chunks = [];
-      this._chunksParagraph = -1;
+      this._pendingParagraph = null;
+      this._queued.clear();
       this._status = 'idle';
       this._notify();
       return this;
@@ -203,23 +209,24 @@
 
     play() {
       if (this._disposed || this._status === 'playing' || this._paragraphs.length === 0) return;
-      if (this._status === 'idle') {
-        if (this._paragraphIndex >= this._paragraphs.length) this._paragraphIndex = 0;
-        if (this._chunksParagraph !== this._paragraphIndex) {
-          this._chunkIndex = 0;
-          this._chunks = [];
-          this._chunksParagraph = -1;
-        }
-      }
+      if (this._batches.length === 0) return;
+      if (this._status === 'idle' && this._cursor >= this._batches.length) this._cursor = 0;
+      const batch = this._batches[this._cursor];
+      if (!batch) return;
+      const startParagraph = this._resolveStartParagraph(this._cursor);
+      this._paragraphIndex = startParagraph;
+      this._pendingParagraph = startParagraph;
       this._status = 'playing';
       this._notify();
-      this._speakCurrent();
+      this._startPipeline();
     }
 
     pause() {
       if (this._status !== 'playing') return;
       this._runId++;
       this._status = 'paused';
+      this._pendingParagraph = this._resolveCurrentParagraph();
+      this._queued.clear();
       this._safeCancel();
       this._notify();
     }
@@ -227,12 +234,12 @@
     stop() {
       if (this._disposed) return;
       this._runId++;
+      this._queued.clear();
       this._safeCancel();
       this._status = 'idle';
+      this._cursor = 0;
       this._paragraphIndex = 0;
-      this._chunkIndex = 0;
-      this._chunks = [];
-      this._chunksParagraph = -1;
+      this._pendingParagraph = null;
       this._notify();
     }
 
@@ -261,14 +268,16 @@
     dispose() {
       if (this._disposed) return;
       this._runId++;
+      this._queued.clear();
       this._safeCancel();
       this._disposed = true;
       this._status = 'idle';
       this._paragraphs = [];
+      this._batches = [];
+      this._paragraphToBatch = [];
+      this._cursor = 0;
       this._paragraphIndex = 0;
-      this._chunkIndex = 0;
-      this._chunks = [];
-      this._chunksParagraph = -1;
+      this._pendingParagraph = null;
     }
 
     _notify() {
@@ -287,14 +296,15 @@
       if (this._disposed || this._paragraphs.length === 0) return;
       const target = Math.max(0, Math.min(this._paragraphs.length - 1, index));
       if (target === this._paragraphIndex) return;
+      const batchIndex = this._paragraphToBatch[target];
+      if (batchIndex == null) return;
       this._paragraphIndex = target;
-      this._chunkIndex = 0;
-      this._chunks = [];
-      this._chunksParagraph = -1;
+      this._cursor = batchIndex;
+      this._pendingParagraph = target;
       if (this._status === 'playing') {
         this._runId++;
         this._notify();
-        this._speakCurrent();
+        this._startPipeline();
       } else {
         this._notify();
       }
@@ -303,89 +313,280 @@
     _restartCurrent() {
       if (this._disposed) return;
       this._runId++;
-      if (this._status === 'playing') this._speakCurrent();
+      if (this._status === 'playing') {
+        this._pendingParagraph = this._resolveCurrentParagraph();
+        this._startPipeline();
+      }
     }
 
-    _speakCurrent() {
-      if (this._disposed || this._status !== 'playing') return;
-      while (this._paragraphIndex < this._paragraphs.length) {
-        if (this._chunksParagraph !== this._paragraphIndex) {
-          this._chunks = splitForSpeech(this._paragraphs[this._paragraphIndex], this._maxChunkLength);
-          this._chunksParagraph = this._paragraphIndex;
-          this._chunkIndex = 0;
+    _endsWithPause(text) {
+      const trimmed = String(text || '').replace(/[”’"'」』）)\]】》]+$/g, '');
+      return /[。！？!?；;…~～—]$/.test(trimmed);
+    }
+
+    _buildBatches() {
+      const units = [];
+      for (let p = 0; p < this._paragraphs.length; p++) {
+        for (const text of splitForSpeech(this._paragraphs[p], this._maxSegmentLength)) {
+          units.push({ paragraphIndex: p, text });
         }
-        if (this._chunks.length > 0 && this._chunkIndex < this._chunks.length) break;
-        this._paragraphIndex++;
-        this._chunkIndex = 0;
-        this._chunks = [];
-        this._chunksParagraph = -1;
       }
-      if (this._paragraphIndex >= this._paragraphs.length) {
+      const batches = [];
+      let current = null;
+      const startBatch = (unit) => ({
+        startParagraph: unit.paragraphIndex,
+        endParagraph: unit.paragraphIndex,
+        text: unit.text,
+        marks: [{ paragraphIndex: unit.paragraphIndex, offset: 0 }],
+      });
+      for (const unit of units) {
+        if (!current) {
+          current = startBatch(unit);
+          continue;
+        }
+        const differentParagraph = unit.paragraphIndex !== current.endParagraph;
+        const separator = differentParagraph && !this._endsWithPause(current.text) ? '。' : '';
+        const candidate = current.text + separator + unit.text;
+        if (this._mergeParagraphs && candidate.length <= this._maxSegmentLength) {
+          const offset = current.text.length + separator.length;
+          current.text = candidate;
+          current.endParagraph = unit.paragraphIndex;
+          if (differentParagraph) {
+            current.marks.push({ paragraphIndex: unit.paragraphIndex, offset });
+          }
+          continue;
+        }
+        batches.push(current);
+        current = startBatch(unit);
+      }
+      if (current) batches.push(current);
+
+      this._batches = batches;
+      this._paragraphToBatch = new Array(this._paragraphs.length);
+      for (let b = 0; b < batches.length; b++) {
+        for (const mark of batches[b].marks) {
+          if (this._paragraphToBatch[mark.paragraphIndex] === undefined) {
+            this._paragraphToBatch[mark.paragraphIndex] = b;
+          }
+        }
+      }
+    }
+
+    _resolveStartParagraph(batchIndex) {
+      const batch = this._batches[batchIndex];
+      if (!batch) return 0;
+      const pending = this._pendingParagraph;
+      if (pending != null && batch.marks.some((mark) => mark.paragraphIndex === pending)) {
+        return pending;
+      }
+      return batch.startParagraph;
+    }
+
+    _resolveCurrentParagraph() {
+      const batch = this._batches[this._cursor];
+      if (!batch) return this._paragraphIndex;
+      return batch.marks.some((mark) => mark.paragraphIndex === this._paragraphIndex)
+        ? this._paragraphIndex
+        : batch.startParagraph;
+    }
+
+    _startPipeline() {
+      if (this._disposed || this._status !== 'playing') return;
+      this._queued.clear();
+      if (this._batches.length === 0) {
         this._complete();
         return;
       }
-
+      if (this._cursor >= this._batches.length) this._cursor = 0;
+      const batch = this._batches[this._cursor];
+      if (!batch) {
+        this._complete();
+        return;
+      }
+      const startParagraph = this._resolveStartParagraph(this._cursor);
+      this._paragraphIndex = startParagraph;
+      this._pendingParagraph = null;
       const runId = ++this._runId;
-      const text = this._chunks[this._chunkIndex];
-      let utterance;
-      try {
-        utterance = new this._Utterance(text);
-      } catch (err) {
+      const batchIndex = this._cursor;
+      this._safeCancel();
+      const token = this._createToken(batchIndex, startParagraph, runId);
+      if (!token) {
+        this._pendingParagraph = startParagraph;
         this._fail('utterance-failed');
         return;
       }
-      utterance.lang = this._lang;
-      utterance.rate = this._rate;
-      if (this._voice) utterance.voice = this._voice;
-      utterance.onend = () => {
-        if (runId !== this._runId || this._status !== 'playing' || this._disposed) return;
-        this._advance();
-      };
-      utterance.onerror = (event) => {
-        if (runId !== this._runId || this._disposed) return;
-        const code = event && event.error ? String(event.error) : 'unknown';
-        if (code === 'canceled' || code === 'interrupted') return;
-        this._fail(code);
-      };
-
-      this._safeCancel();
+      this._queued.set(batchIndex, token);
       const speak = () => {
         if (runId !== this._runId || this._status !== 'playing' || this._disposed) return;
         try {
-          this._synth.speak(utterance);
+          this._synth.speak(token.utterance);
         } catch (err) {
+          this._queued.delete(batchIndex);
+          this._pendingParagraph = this._resolveCurrentParagraph();
           this._fail('speak-failed');
         }
       };
       this._defer(speak);
     }
 
-    _advance() {
-      if (this._chunkIndex + 1 < this._chunks.length) {
-        this._chunkIndex++;
-        this._speakCurrent();
+    _createToken(batchIndex, startParagraph, runId) {
+      const batch = this._batches[batchIndex];
+      if (!batch) return null;
+      let marks = batch.marks.map((mark) => ({ ...mark }));
+      let sliceAt = 0;
+      if (startParagraph != null) {
+        const markIndex = marks.findIndex((mark) => mark.paragraphIndex === startParagraph);
+        if (markIndex > 0) {
+          sliceAt = marks[markIndex].offset;
+          marks = marks.slice(markIndex).map((mark) => ({
+            paragraphIndex: mark.paragraphIndex,
+            offset: mark.offset - sliceAt,
+          }));
+        }
+      }
+      const text = sliceAt > 0 ? batch.text.slice(sliceAt) : batch.text;
+      let utterance;
+      try {
+        utterance = new this._Utterance(text);
+      } catch (err) {
+        return null;
+      }
+      utterance.lang = this._lang;
+      utterance.rate = this._rate;
+      if (this._voice) utterance.voice = this._voice;
+      const token = {
+        batchIndex,
+        runId,
+        utterance,
+        marks,
+        startParagraph: marks[0].paragraphIndex,
+        started: false,
+        ended: false,
+      };
+      utterance.onstart = () => {
+        if (runId !== this._runId || this._status !== 'playing' || this._disposed) return;
+        if (!token.started) {
+          token.started = true;
+          this._onStart({ index: this._paragraphIndex, batchIndex: token.batchIndex });
+        }
+        this._queueLookahead(token.batchIndex, runId);
+      };
+      utterance.onboundary = (event) => {
+        if (runId !== this._runId || this._status !== 'playing' || this._disposed || token.ended) {
+          return;
+        }
+        const charIndex = Number(event && event.charIndex);
+        if (!Number.isFinite(charIndex)) return;
+        let mapped = token.marks[0].paragraphIndex;
+        for (const mark of token.marks) {
+          if (mark.offset <= charIndex) mapped = mark.paragraphIndex;
+          else break;
+        }
+        if (mapped !== this._paragraphIndex) {
+          this._paragraphIndex = mapped;
+          this._notify();
+        }
+      };
+      utterance.onend = () => {
+        if (
+          runId !== this._runId ||
+          this._status !== 'playing' ||
+          this._disposed ||
+          token.ended
+        ) {
+          return;
+        }
+        token.ended = true;
+        this._queued.delete(token.batchIndex);
+        this._handleTokenEnd(token);
+      };
+      utterance.onerror = (event) => {
+        if (
+          runId !== this._runId ||
+          this._status !== 'playing' ||
+          this._disposed ||
+          token.ended
+        ) {
+          return;
+        }
+        const code = event && event.error ? String(event.error) : 'unknown';
+        if (code === 'canceled' || code === 'interrupted') return;
+        token.ended = true;
+        this._queued.delete(token.batchIndex);
+        this._cursor = token.batchIndex;
+        if (!token.marks.some((mark) => mark.paragraphIndex === this._paragraphIndex)) {
+          this._paragraphIndex = token.startParagraph;
+        }
+        this._pendingParagraph = this._paragraphIndex;
+        this._fail(code);
+      };
+      return token;
+    }
+
+    _queueLookahead(afterBatchIndex, runId) {
+      if (runId !== this._runId || this._status !== 'playing' || this._disposed) return;
+      const nextBatchIndex = afterBatchIndex + 1;
+      if (nextBatchIndex >= this._batches.length) return;
+      if (this._queued.has(nextBatchIndex)) return;
+      const token = this._createToken(nextBatchIndex, null, runId);
+      if (!token) {
+        this._cursor = nextBatchIndex;
+        this._paragraphIndex = this._batches[nextBatchIndex].startParagraph;
+        this._pendingParagraph = this._paragraphIndex;
+        this._fail('utterance-failed');
         return;
       }
-      this._paragraphIndex++;
-      this._chunkIndex = 0;
-      this._chunks = [];
-      this._chunksParagraph = -1;
-      if (this._paragraphIndex >= this._paragraphs.length) {
+      this._queued.set(nextBatchIndex, token);
+      try {
+        this._synth.speak(token.utterance);
+      } catch (err) {
+        this._queued.delete(nextBatchIndex);
+        this._cursor = nextBatchIndex;
+        this._paragraphIndex = token.startParagraph;
+        this._pendingParagraph = this._paragraphIndex;
+        this._fail('speak-failed');
+      }
+    }
+
+    _handleTokenEnd(token) {
+      const runId = token.runId;
+      const nextBatchIndex = token.batchIndex + 1;
+      if (nextBatchIndex >= this._batches.length) {
         this._complete();
         return;
       }
-      this._notify();
-      this._speakCurrent();
+      this._cursor = nextBatchIndex;
+      this._pendingParagraph = null;
+      const nextBatch = this._batches[nextBatchIndex];
+      const paragraphChanged = nextBatch.startParagraph !== this._paragraphIndex;
+      this._paragraphIndex = nextBatch.startParagraph;
+      if (paragraphChanged) this._notify();
+      if (this._disposed || this._status !== 'playing' || runId !== this._runId) return;
+      if (this._queued.has(nextBatchIndex)) return;
+      const nextToken = this._createToken(nextBatchIndex, null, runId);
+      if (!nextToken) {
+        this._pendingParagraph = this._paragraphIndex;
+        this._fail('utterance-failed');
+        return;
+      }
+      this._queued.set(nextBatchIndex, nextToken);
+      try {
+        this._synth.speak(nextToken.utterance);
+      } catch (err) {
+        this._queued.delete(nextBatchIndex);
+        this._pendingParagraph = this._paragraphIndex;
+        this._fail('speak-failed');
+      }
     }
 
     _complete() {
       if (this._disposed) return;
       this._runId++;
       this._status = 'idle';
+      this._cursor = 0;
       this._paragraphIndex = 0;
-      this._chunkIndex = 0;
-      this._chunks = [];
-      this._chunksParagraph = -1;
+      this._pendingParagraph = null;
+      this._queued.clear();
       this._notify();
       this._onComplete();
     }
@@ -394,7 +595,10 @@
       if (this._disposed) return;
       this._runId++;
       this._status = 'paused';
+      this._queued.clear();
       this._safeCancel();
+      this._pendingParagraph = this._resolveCurrentParagraph();
+      this._paragraphIndex = this._pendingParagraph;
       this._notify();
       this._onError(code);
     }
@@ -407,5 +611,6 @@
     voiceKey,
     voiceLabel,
     MAX_CHUNK_LENGTH,
+    MAX_SEGMENT_LENGTH,
   };
 });

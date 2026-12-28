@@ -12,12 +12,18 @@ const VOICE_A = { name: 'Microsoft Huihui', lang: 'zh-CN', voiceURI: 'huihui', l
 const VOICE_B = { name: 'Microsoft Xiaoxiao', lang: 'zh-CN', voiceURI: 'xiaoxiao', localService: false };
 const VOICE_EN = { name: 'Microsoft Zira', lang: 'en-US', voiceURI: 'zira', localService: true };
 
+const DEFAULT_BATCH_TEXT =
+  '第 1 章 试读。神器方舟：苍穹誓言号。沿途海兽潜伏，根本不敢触其锋芒。夜幕领众人懵逼。';
+const DEFAULT_OFFSETS = { title: 0, p1: 9, p2: 20, p3: 36 };
+
 class FakeUtterance {
   constructor(text) {
     this.text = text;
     this.lang = '';
     this.rate = 1;
     this.voice = null;
+    this.onstart = null;
+    this.onboundary = null;
     this.onend = null;
     this.onerror = null;
   }
@@ -30,11 +36,13 @@ class FakeSynth {
     this.spoken = [];
     this.queue = [];
     this.cancelCount = 0;
+    this.autoStart = true;
   }
 
   speak(utterance) {
     this.spoken.push(utterance);
     this.queue.push(utterance);
+    if (this.autoStart && utterance.onstart) utterance.onstart({});
   }
 
   cancel() {
@@ -60,10 +68,24 @@ class FakeSynth {
     for (const listener of this._listeners.voiceschanged || []) listener({ type: 'voiceschanged' });
   }
 
+  start() {
+    const utterance = this.queue[0] || null;
+    if (!utterance) throw new Error('nothing queued to start');
+    if (utterance.onstart) utterance.onstart({});
+    return utterance;
+  }
+
   finish() {
     const utterance = this.queue.shift();
     if (!utterance) throw new Error('nothing queued to finish');
     if (utterance.onend) utterance.onend({});
+    return utterance;
+  }
+
+  boundary(charIndex) {
+    const utterance = this.queue[0] || null;
+    if (!utterance) throw new Error('nothing queued to boundary');
+    if (utterance.onboundary) utterance.onboundary({ charIndex, name: 'word' });
     return utterance;
   }
 
@@ -201,14 +223,15 @@ test('fallback player reads title and decoded paragraphs with highlight, pause a
 
   h.click('.fq-fab');
   h.click('.fq-play');
-  assert.equal(h.synth.spoken.at(-1).text, '第 1 章 试读');
+  assert.equal(h.synth.spoken.length, 1);
+  assert.equal(h.synth.spoken[0].text, DEFAULT_BATCH_TEXT);
   assert.equal(h.q('.fq-status').textContent, '正在朗读 1 / 4');
   assert.equal(h.q('.fq-play').dataset.playing, 'true');
   assert.equal(h.q('.fq-preview-text').textContent, '第 1 章 试读');
   assert.ok(h.doc.querySelector('.muye-reader-title').classList.contains('fq-tts-current'));
 
-  h.synth.finish();
-  assert.equal(h.synth.spoken.at(-1).text, '神器方舟：苍穹誓言号。');
+  h.synth.boundary(DEFAULT_OFFSETS.p1);
+  assert.equal(h.synth.spoken.length, 1);
   assert.equal(h.q('.fq-status').textContent, '正在朗读 2 / 4');
   const firstPara = h.doc.querySelectorAll('.muye-reader-content p')[0];
   assert.ok(firstPara.classList.contains('fq-tts-current'));
@@ -222,12 +245,18 @@ test('fallback player reads title and decoded paragraphs with highlight, pause a
 
   h.click('.fq-play');
   assert.equal(h.q('.fq-status').textContent, '正在朗读 2 / 4');
-  assert.equal(h.synth.spoken.at(-1).text, '神器方舟：苍穹誓言号。');
+  assert.equal(h.synth.spoken.length, 2);
+  assert.equal(
+    h.synth.spoken.at(-1).text,
+    '神器方舟：苍穹誓言号。沿途海兽潜伏，根本不敢触其锋芒。夜幕领众人懵逼。'
+  );
 
-  h.synth.finish();
+  h.synth.boundary(11);
   assert.equal(h.q('.fq-status').textContent, '正在朗读 3 / 4');
-  h.synth.finish();
+  assert.equal(h.q('.fq-preview-text').textContent, '沿途海兽潜伏，根本不敢触其锋芒。');
+  h.synth.boundary(27);
   assert.equal(h.q('.fq-status').textContent, '正在朗读 4 / 4');
+  assert.equal(h.q('.fq-preview-text').textContent, '夜幕领众人懵逼。');
   h.synth.finish();
 
   assert.equal(h.q('.fq-status').textContent, '本章已读完');
@@ -237,8 +266,34 @@ test('fallback player reads title and decoded paragraphs with highlight, pause a
   assert.equal(nextClicks, 0);
 
   h.click('.fq-play');
-  assert.equal(h.synth.spoken.at(-1).text, '第 1 章 试读');
+  assert.equal(h.synth.spoken.at(-1).text, DEFAULT_BATCH_TEXT);
   assert.equal(h.q('.fq-status').textContent, '正在朗读 1 / 4');
+});
+
+test('shows a synthesizing status while waiting for the utterance to start', (t) => {
+  const h = mountApp({ settings: { rate: 1, voiceKey: '', autoNext: false } });
+  t.after(h.cleanup);
+  h.synth.autoStart = false;
+
+  h.click('.fq-fab');
+  h.click('.fq-play');
+  assert.equal(h.q('.fq-status').textContent, '正在合成语音…');
+  assert.equal(h.q('.fq-play').dataset.playing, 'true');
+  assert.equal(h.synth.spoken.length, 1);
+
+  h.synth.start();
+  assert.equal(h.q('.fq-status').textContent, '正在朗读 1 / 4');
+  assert.equal(h.q('.fq-play').dataset.playing, 'true');
+
+  h.synth.boundary(DEFAULT_OFFSETS.p1);
+  assert.equal(h.q('.fq-status').textContent, '正在朗读 2 / 4');
+
+  h.click('.fq-play');
+  assert.equal(h.q('.fq-status').textContent, '已暂停 · 2 / 4');
+  h.click('.fq-play');
+  assert.equal(h.q('.fq-status').textContent, '正在合成语音…');
+  h.synth.start();
+  assert.equal(h.q('.fq-status').textContent, '正在朗读 2 / 4');
 });
 
 test('prev and next controls move between paragraphs and disable at bounds', (t) => {
@@ -257,13 +312,18 @@ test('prev and next controls move between paragraphs and disable at bounds', (t)
   assert.equal(h.q('.fq-prev').disabled, true);
 
   h.click('.fq-play');
+  assert.equal(h.synth.spoken.at(-1).text, DEFAULT_BATCH_TEXT);
+  assert.equal(h.q('.fq-status').textContent, '正在朗读 1 / 4');
   h.click('.fq-next');
-  assert.equal(h.synth.spoken.at(-1).text, '神器方舟：苍穹誓言号。');
+  assert.equal(
+    h.synth.spoken.at(-1).text,
+    '神器方舟：苍穹誓言号。沿途海兽潜伏，根本不敢触其锋芒。夜幕领众人懵逼。'
+  );
   assert.equal(h.q('.fq-status').textContent, '正在朗读 2 / 4');
   assert.ok(h.doc.querySelectorAll('.muye-reader-content p')[0].classList.contains('fq-tts-current'));
 
   h.click('.fq-prev');
-  assert.equal(h.synth.spoken.at(-1).text, '第 1 章 试读');
+  assert.equal(h.synth.spoken.at(-1).text, DEFAULT_BATCH_TEXT);
   assert.equal(h.q('.fq-status').textContent, '正在朗读 1 / 4');
   assert.equal(h.q('.fq-prev').disabled, true);
 });
@@ -301,7 +361,7 @@ test('active paragraph is revealed above the open panel and rapid seeks coalesce
   await wait(45);
   assert.equal(scrollCalls.length, 0);
 
-  h.synth.finish();
+  h.synth.boundary(DEFAULT_OFFSETS.p1);
   await wait(45);
   assert.equal(scrollCalls.length, 1);
   assert.equal(scrollCalls[0].el, firstPara);
@@ -380,9 +440,9 @@ test('auto-continues to the next chapter and reads newly decoded content', async
 
   h.click('.fq-fab');
   h.click('.fq-play');
-  assert.equal(h.synth.spoken.at(-1).text, '第 1 章 试读');
+  assert.equal(h.synth.spoken.at(-1).text, DEFAULT_BATCH_TEXT);
 
-  for (let i = 0; i < 4; i++) h.synth.finish();
+  h.synth.finish();
   assert.equal(nextClicks, 1);
   assert.match(h.q('.fq-notice').textContent, /正在进入下一章/);
 
@@ -391,7 +451,7 @@ test('auto-continues to the next chapter and reads newly decoded content', async
   assert.equal(/[\uE000-\uF8FF]/.test(content.textContent), false);
   assert.equal(content.querySelector('p').textContent, '在神方新的正文。');
   assert.equal(h.q('.fq-title').textContent, '第 2 章 新的旅程');
-  assert.equal(h.synth.spoken.at(-1).text, '第 2 章 新的旅程');
+  assert.equal(h.synth.spoken.at(-1).text, '第 2 章 新的旅程。在神方新的正文。神方结束。');
   assert.equal(h.q('.fq-status').textContent, '正在朗读 1 / 3');
   assert.ok(h.doc.querySelector('.muye-reader-title').classList.contains('fq-tts-current'));
 });
@@ -402,8 +462,8 @@ test('manual chapter changes are decoded; playing continues while paused stays i
 
   h.click('.fq-fab');
   h.click('.fq-play');
-  h.synth.finish();
-  assert.equal(h.synth.spoken.at(-1).text, '神器方舟：苍穹誓言号。');
+  h.synth.boundary(DEFAULT_OFFSETS.p1);
+  assert.equal(h.q('.fq-status').textContent, '正在朗读 2 / 4');
 
   h.doc.querySelector('.muye-reader-title').textContent = '第 3 章 手动翻章';
   h.doc.querySelector('.muye-reader-content').innerHTML = '<p>\uE522\uE54B新章。</p><p>第二段。</p>';
@@ -412,7 +472,7 @@ test('manual chapter changes are decoded; playing continues while paused stays i
   assert.equal(h.doc.querySelector('.muye-reader-content p').textContent, '神方新章。');
   assert.equal(h.q('.fq-title').textContent, '第 3 章 手动翻章');
   assert.equal(h.q('.fq-status').textContent, '正在朗读 1 / 3');
-  assert.equal(h.synth.spoken.at(-1).text, '第 3 章 手动翻章');
+  assert.equal(h.synth.spoken.at(-1).text, '第 3 章 手动翻章。神方新章。第二段。');
 
   h.click('.fq-play');
   assert.equal(h.q('.fq-status').textContent, '已暂停 · 1 / 3');
@@ -490,7 +550,7 @@ test('mid-chapter font change pauses playback even when the text signature is un
 
   h.click('.fq-fab');
   h.click('.fq-play');
-  h.synth.finish();
+  h.synth.boundary(9);
   assert.equal(h.q('.fq-status').textContent, '正在朗读 2 / 2');
   assert.ok(h.doc.querySelector('.muye-reader-content p').classList.contains('fq-tts-current'));
   assert.equal(h.synth.queue.length, 1);
@@ -516,7 +576,7 @@ test('content disappearing while playing stops speech and resumes when the chapt
 
   h.click('.fq-fab');
   h.click('.fq-play');
-  h.synth.finish();
+  h.synth.boundary(DEFAULT_OFFSETS.p1);
   assert.equal(h.q('.fq-status').textContent, '正在朗读 2 / 4');
   assert.equal(h.synth.queue.length, 1);
 
@@ -539,7 +599,7 @@ test('content disappearing while playing stops speech and resumes when the chapt
 
   assert.equal(newContent.querySelector('p').textContent, '神方新章。');
   assert.equal(h.q('.fq-status').textContent, '正在朗读 1 / 3');
-  assert.equal(h.synth.spoken.at(-1).text, '第 1 章 试读');
+  assert.equal(h.synth.spoken.at(-1).text, '第 1 章 试读。神方新章。第二段。');
   assert.ok(h.doc.querySelector('.muye-reader-title').classList.contains('fq-tts-current'));
 });
 
@@ -557,7 +617,7 @@ test('re-rendering identical markup updates paragraph elements without restartin
 
   h.click('.fq-fab');
   h.click('.fq-play');
-  h.synth.finish();
+  h.synth.boundary(DEFAULT_OFFSETS.p1);
   assert.equal(h.q('.fq-status').textContent, '正在朗读 2 / 4');
   const spokenBefore = h.synth.spoken.length;
 
@@ -571,7 +631,7 @@ test('re-rendering identical markup updates paragraph elements without restartin
   assert.equal(h.synth.spoken.length, spokenBefore);
   assert.ok(newParas[0].classList.contains('fq-tts-current'));
 
-  h.synth.finish();
+  h.synth.boundary(DEFAULT_OFFSETS.p2);
   assert.equal(h.q('.fq-status').textContent, '正在朗读 3 / 4');
   assert.ok(newParas[1].classList.contains('fq-tts-current'));
   assert.equal(newParas[0].classList.contains('fq-tts-current'), false);

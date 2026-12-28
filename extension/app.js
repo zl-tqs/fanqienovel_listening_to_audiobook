@@ -477,6 +477,7 @@
     let lastSignature = '';
     let warning = null;
     let finished = false;
+    let preparing = false;
     let pendingNextChapter = false;
     let resumeWhenContentReturns = false;
     let pendingNextTimer = null;
@@ -731,8 +732,9 @@
           warning && warning.code === 'font-unverified'
             ? '字体校验失败，已暂停听书'
             : '字体已更新，已暂停听书';
-      } else if (status === 'playing') statusText = `正在朗读 ${index + 1} / ${total}`;
-      else if (status === 'paused') statusText = `已暂停 · ${index + 1} / ${total}`;
+      } else if (status === 'playing') {
+        statusText = preparing ? '正在合成语音…' : `正在朗读 ${index + 1} / ${total}`;
+      } else if (status === 'paused') statusText = `已暂停 · ${index + 1} / ${total}`;
       else if (finished) statusText = '本章已读完';
       else statusText = '准备就绪';
       els.status.textContent = statusText;
@@ -828,7 +830,14 @@
             : (fn) => win.setTimeout(fn, 25),
         onChange: (state) => {
           speakerState = state;
+          if (state.status !== 'playing') preparing = false;
           refreshUi();
+        },
+        onStart: () => {
+          if (preparing) {
+            preparing = false;
+            refreshUi();
+          }
         },
         onComplete: handleComplete,
         onError: (code) => {
@@ -846,6 +855,7 @@
             els.voice.value = settings.voiceKey;
             saveSettings();
             speaker.setVoice(localVoice);
+            preparing = true;
             speaker.play();
             setNotice(
               `在线音色合成失败，已自动切换为本地音色“${speechLib.voiceLabel(localVoice)}”。`,
@@ -917,22 +927,32 @@
         speaker.pause();
       } else {
         finished = false;
+        preparing = true;
         speaker.play();
       }
     }
 
     function onRateChange() {
       const value = Number(els.rate.value);
-      settings.rate = RATES.includes(value) ? value : 1;
-      if (speaker) speaker.setRate(settings.rate);
+      const nextRate = RATES.includes(value) ? value : 1;
+      const changed = nextRate !== settings.rate;
+      settings.rate = nextRate;
+      if (speaker) {
+        if (changed && speaker.getState().status === 'playing') preparing = true;
+        speaker.setRate(settings.rate);
+      }
       saveSettings();
     }
 
     function onVoiceChange() {
       const key = els.voice.value;
+      const changed = key !== settings.voiceKey;
       settings.voiceKey = key;
       const chosen = voices.find((voice) => speechLib.voiceKey(voice) === key) || null;
-      if (speaker) speaker.setVoice(chosen);
+      if (speaker) {
+        if (changed && speaker.getState().status === 'playing') preparing = true;
+        speaker.setVoice(chosen);
+      }
       saveSettings();
     }
 
@@ -942,11 +962,17 @@
     }
 
     function onPrevClick() {
-      if (speaker && currentItems.length > 0 && latestSnapshot && !latestSnapshot.blocked) speaker.prev();
+      if (!(speaker && currentItems.length > 0 && latestSnapshot && !latestSnapshot.blocked)) return;
+      const state = speaker.getState();
+      if (state.status === 'playing' && state.index > 0) preparing = true;
+      speaker.prev();
     }
 
     function onNextClick() {
-      if (speaker && currentItems.length > 0 && latestSnapshot && !latestSnapshot.blocked) speaker.next();
+      if (!(speaker && currentItems.length > 0 && latestSnapshot && !latestSnapshot.blocked)) return;
+      const state = speaker.getState();
+      if (state.status === 'playing' && state.index < state.total - 1) preparing = true;
+      speaker.next();
     }
 
     on(els.fab, 'click', () => openPanel(true));
@@ -1066,6 +1092,7 @@
           speaker.load(currentItems.map((item) => item.text));
           if (shouldAutoPlay) {
             finished = false;
+            preparing = true;
             speaker.play();
           }
         }

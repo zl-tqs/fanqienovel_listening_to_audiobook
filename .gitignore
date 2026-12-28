@@ -1,8 +1,9 @@
 # Dependencies
 node_modules/
 
-# Local-only captured page: contains account info and novel content, never commit
+# Local-only captured pages: contain account info and novel content, never commit
 HTML.txt
+novel_txt/
 
 # Scratch / verification artifacts
 _probe/
