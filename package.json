@@ -1,0 +1,12 @@
+{
+  "name": "fanqie-reader-tts",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tests for the Fanqie reader decode + read-aloud Edge extension",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "jsdom": "^29.1.1"
+  }
+}

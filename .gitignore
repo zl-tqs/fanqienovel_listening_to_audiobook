@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Local-only captured page: contains account info and novel content, never commit
+HTML.txt
+
+# Scratch / verification artifacts
+_probe/
+*.log
+*.tmp
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,0 +1,16 @@
+.fq-tts-current {
+  background-color: rgba(255, 190, 92, 0.24) !important;
+  box-shadow: inset 3px 0 0 rgba(255, 154, 69, 0.9) !important;
+  border-radius: 4px !important;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  scroll-margin-top: 88px;
+  scroll-margin-bottom: 140px;
+  transition: background-color 0.2s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fq-tts-current {
+    transition: none !important;
+  }
+}
