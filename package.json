@@ -1,6 +1,6 @@
 {
   "name": "fanqie-reader-tts",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "private": true,
   "description": "Tests for the Fanqie reader decode + read-aloud Edge extension",
   "scripts": {

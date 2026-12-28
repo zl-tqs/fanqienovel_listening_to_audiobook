@@ -348,6 +348,24 @@ test('Speaker inserts pause punctuation only between merged paragraphs that need
   assert.equal(h.completed, 1);
 });
 
+test('Speaker softens intra-paragraph periods while keeping paragraph endings in merged speech', () => {
+  const h = createHarness(['第一句。第二句。', '“你好。”他说。', '“走吧。”'], {
+    mergeParagraphs: true,
+    maxSegmentLength: 150,
+  });
+  h.speaker.play();
+  assert.equal(h.synth.spoken.length, 1);
+  assert.equal(h.synth.spoken[0].text, '第一句；第二句。“你好”；他说。“走吧。”');
+
+  h.changes.length = 0;
+  h.synth.boundary(8);
+  assert.equal(h.speaker.getState().index, 1);
+  h.synth.boundary(16);
+  assert.equal(h.speaker.getState().index, 2);
+  h.synth.finish();
+  assert.equal(h.completed, 1);
+});
+
 test('Speaker fills batches up to the segment limit and prefetches the next batch on start', () => {
   const h = createHarness(['第一段。', '第二段。', '第三段。', '第四段。'], {
     mergeParagraphs: true,

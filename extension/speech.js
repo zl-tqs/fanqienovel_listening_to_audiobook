@@ -80,6 +80,32 @@
     return chunks;
   }
 
+  function softenIntraParagraphPauses(text) {
+    const source = String(text || '');
+    if (!source.includes('。')) return source;
+    const chars = source.split('');
+    const hasSubstantiveAfter = (from) => {
+      for (let i = from; i < chars.length; i++) {
+        const ch = chars[i];
+        if (/\s/.test(ch) || CLOSERS.has(ch)) continue;
+        return true;
+      }
+      return false;
+    };
+    for (let i = 0; i < chars.length; i++) {
+      if (chars[i] !== '。' || !hasSubstantiveAfter(i + 1)) continue;
+      const next = chars[i + 1];
+      if (next && CLOSERS.has(next)) {
+        chars[i] = next;
+        chars[i + 1] = '；';
+        i++;
+      } else {
+        chars[i] = '；';
+      }
+    }
+    return chars.join('');
+  }
+
   function voiceKey(voice) {
     if (!voice) return '';
     return String(voice.voiceURI || voice.name || '');
@@ -327,7 +353,10 @@
     _buildBatches() {
       const units = [];
       for (let p = 0; p < this._paragraphs.length; p++) {
-        for (const text of splitForSpeech(this._paragraphs[p], this._maxSegmentLength)) {
+        const source = this._mergeParagraphs
+          ? softenIntraParagraphPauses(this._paragraphs[p])
+          : this._paragraphs[p];
+        for (const text of splitForSpeech(source, this._maxSegmentLength)) {
           units.push({ paragraphIndex: p, text });
         }
       }
